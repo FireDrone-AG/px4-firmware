@@ -161,7 +161,7 @@ InputRC::UpdateResult InputRC::_read_control_data_from_subscription(ControlData 
 			if (_last_stabilized_rate_update != 0) {
 				const float dt = math::constrain((now - _last_stabilized_rate_update) * 1e-6f, 0.f, 0.1f);
 				const float pitch_rate = math::radians(_parameters.mnt_rate_pitch) * new_aux_values[1];
-				const float pitch_limit = math::radians(_parameters.mnt_range_pitch);
+				const float pitch_limit = math::radians(_parameters.mnt_range_pitch / 2.f);
 
 				_stabilized_rate_pitch_target = math::constrain(_stabilized_rate_pitch_target + pitch_rate * dt,
 										-pitch_limit, pitch_limit);
