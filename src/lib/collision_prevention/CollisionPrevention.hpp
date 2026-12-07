@@ -142,6 +142,8 @@ protected:
 	float _getObstacleDistance(const matrix::Vector2f &direction);
 
 	float _getScale(const float &reference_distance);
+	float _getTtcScale(const float reference_distance, const float accel_towards, const matrix::Vector2f &towards_dir);
+	matrix::Vector2f _setpoint_vel{};
 
 	/**
 	 * Determines whether a new sensor measurement is used
@@ -201,7 +203,9 @@ private:
 		(ParamFloat<px4::params::MPC_JERK_MAX>) _param_mpc_jerk_max, 	/**< vehicle maximum jerk*/
 		(ParamFloat<px4::params::MPC_ACC_HOR>) _param_mpc_acc_hor, 	/**< vehicle maximum horizontal acceleration*/
 		(ParamFloat<px4::params::MPC_XY_VEL_P_ACC>) _param_mpc_xy_vel_p_acc, /**< p gain from velocity controller*/
-		(ParamFloat<px4::params::MPC_VEL_MANUAL>) _param_mpc_vel_manual   /**< maximum velocity in manual flight mode*/
+		(ParamFloat<px4::params::MPC_VEL_MANUAL>) _param_mpc_vel_manual,   /**< maximum velocity in manual flight mode*/
+		(ParamFloat<px4::params::CP_SLOW_TTC>) _param_cp_slow_ttc,	/**< FireDrone: time to the keep distance at the allowed speed*/
+		(ParamFloat<px4::params::CP_CREEP_VEL>) _param_cp_creep_vel	/**< FireDrone: speed always allowed towards obstacles*/
 	)
 
 	/**

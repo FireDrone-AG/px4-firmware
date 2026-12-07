@@ -45,3 +45,33 @@ parameters:
           Only used in Position mode.
       type: boolean
       default: 0
+    CP_SLOW_TTC:
+      description:
+        short: Collision prevention time to the keep distance (FireDrone)
+        long: |-
+          Limits the speed towards an obstacle to the speed that would reach CP_DIST in this
+          many seconds, and brakes towards that speed when faster. Replaces the stock slowdown
+          zone, which is tied to MPC_VEL_MANUAL / MPC_XY_P. Disabled (stock behaviour) if 0.
+
+          Only used in Position mode.
+      type: float
+      default: 0.0
+      min: 0
+      max: 5
+      unit: s
+      decimal: 1
+    CP_CREEP_VEL:
+      description:
+        short: Collision prevention creep speed (FireDrone)
+        long: |-
+          Speed towards an obstacle that collision prevention always allows, also inside CP_DIST,
+          so a held stick reaches the obstacle at this speed. Releasing the stick stops the vehicle.
+          Needs CP_SLOW_TTC > 0. Disabled (stop at CP_DIST) if 0.
+
+          Only used in Position mode.
+      type: float
+      default: 0.0
+      min: 0
+      max: 1
+      unit: m/s
+      decimal: 2

@@ -1370,3 +1370,78 @@ TEST_F(CollisionPreventionTest, enterData)
 	EXPECT_TRUE(cp.test_enterData(16, 30.f, 1.5f)); //longer range, reading in range
 	EXPECT_TRUE(cp.test_enterData(16, 30.f, 31.f)); //longer range, reading out of range
 }
+
+// FireDrone: CP_SLOW_TTC and CP_CREEP_VEL. A wall straight ahead (body frame, yaw 0), stick forward, at rest.
+static Vector2f ttcCreepSetpoint(float wall_m, float cp_dist, float ttc, float creep)
+{
+	TestCollisionPrevention cp;
+	vehicle_attitude_s attitude{};
+	attitude.timestamp = hrt_absolute_time();
+	attitude.q[0] = 1.0f;
+
+	float guide = 0.f;
+	param_set(param_handle(px4::params::CP_DIST), &cp_dist);
+	param_set(param_handle(px4::params::CP_GUIDE_ANG), &guide);
+	param_set(param_handle(px4::params::CP_SLOW_TTC), &ttc);
+	param_set(param_handle(px4::params::CP_CREEP_VEL), &creep);
+	cp.paramsChanged();
+
+	obstacle_distance_s message{};
+	message.frame = message.MAV_FRAME_BODY_FRD;
+	message.min_distance = 5;
+	message.max_distance = 600;
+	message.increment = 5;
+	message.timestamp = hrt_absolute_time();
+
+	for (int i = 0; i < 72; i++) {
+		// the wall covers +-10 deg ahead; elsewhere "clear" (max_distance + 1)
+		message.distances[i] = (i <= 1 || i >= 70) ? (uint16_t)(wall_m * 100.f) : 601;
+	}
+
+	orb_advert_t obstacle_distance_pub = orb_advertise(ORB_ID(obstacle_distance), &message);
+	orb_advert_t vehicle_attitude_pub = orb_advertise(ORB_ID(vehicle_attitude), &attitude);
+	Vector2f setpoint(6.f, 0.f);
+	cp.modifySetpoint(setpoint, Vector2f(0.f, 0.f));
+	orb_unadvertise(obstacle_distance_pub);
+	orb_unadvertise(vehicle_attitude_pub);
+	return setpoint;
+}
+
+static float dragPerSpeed()
+{
+	float acc_hor, vel_manual;
+	param_get(param_handle(px4::params::MPC_ACC_HOR), &acc_hor);
+	param_get(param_handle(px4::params::MPC_VEL_MANUAL), &vel_manual);
+	return 2.f * acc_hor / vel_manual;
+}
+
+TEST_F(CollisionPreventionTest, slowTtcLimitsSpeedTowardsObstacle)
+{
+	// WHEN: the wall is 3 m ahead, CP_DIST 0.6 m, CP_SLOW_TTC 2 s
+	const Vector2f setpoint = ttcCreepSetpoint(3.f, 0.6f, 2.f, 0.f);
+
+	// THEN: the stick is limited to the acceleration that holds (3 - 0.6) / 2 = 1.2 m/s against drag
+	EXPECT_NEAR(setpoint(0), 1.2f * dragPerSpeed(), 1e-4f);
+	EXPECT_NEAR(setpoint(1), 0.f, 1e-4f);
+}
+
+TEST_F(CollisionPreventionTest, slowTtcFarObstacleUntouched)
+{
+	// WHEN: the wall is 5.9 m ahead, where stock CP would already cut the stick
+	const Vector2f setpoint = ttcCreepSetpoint(5.9f, 0.6f, 0.5f, 0.f);
+
+	// THEN: the allowed speed (10.6 m/s) is above what the stick asks for, so the stick is untouched
+	EXPECT_NEAR(setpoint(0), 6.f, 1e-4f);
+}
+
+TEST_F(CollisionPreventionTest, creepInsideKeepDistance)
+{
+	// WHEN: the wall is 0.4 m ahead, inside CP_DIST 0.6 m, with and without a 0.3 m/s creep speed
+	const Vector2f stop = ttcCreepSetpoint(0.4f, 0.6f, 2.f, 0.f);
+	const Vector2f creep = ttcCreepSetpoint(0.4f, 0.6f, 2.f, 0.3f);
+
+	// THEN: without creep the drone is held off (no push towards the wall); with creep it is pushed
+	// with the acceleration that holds 0.3 m/s against drag
+	EXPECT_LE(stop(0), 0.f);
+	EXPECT_NEAR(creep(0), 0.3f * dragPerSpeed(), 1e-4f);
+}
