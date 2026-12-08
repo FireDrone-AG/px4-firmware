@@ -49,9 +49,13 @@ parameters:
       description:
         short: Collision prevention time to the keep distance (FireDrone)
         long: |-
-          Limits the speed towards an obstacle to the speed that would reach CP_DIST in this
-          many seconds, and brakes towards that speed when faster. Replaces the stock slowdown
-          zone, which is tied to MPC_VEL_MANUAL / MPC_XY_P. Disabled (stock behaviour) if 0.
+          Enables FireDrone's corridor rule, which replaces stock collision prevention (CP_GUIDE_ANG
+          is not used). Only obstacles in a strip CP_DIST either side of the stick direction count.
+          Towards one, the speed is limited to the speed that would reach CP_DIST in this many
+          seconds; the stick is only shortened along its own direction, never turned, and the
+          vehicle brakes along its velocity when faster than the limit in that direction.
+          Obstacles within 0.35 m of the path can slow it to CP_CREEP_VEL, those further out
+          (up to CP_DIST) to CP_SQUEEZE_VEL. Disabled (stock behaviour) if 0.
 
           Only used in Position mode.
       type: float
@@ -64,9 +68,10 @@ parameters:
       description:
         short: Collision prevention creep speed (FireDrone)
         long: |-
-          Speed towards an obstacle that collision prevention always allows, also inside CP_DIST,
-          so a held stick reaches the obstacle at this speed. Releasing the stick stops the vehicle.
-          Needs CP_SLOW_TTC > 0. Disabled (stop at CP_DIST) if 0.
+          Speed towards an obstacle in the vehicle's path (within 0.35 m of it) that collision
+          prevention always allows, also inside CP_DIST, so a held stick reaches the obstacle at
+          this speed. Releasing the stick stops the vehicle. Needs CP_SLOW_TTC > 0. Disabled
+          (stop at CP_DIST) if 0.
 
           Only used in Position mode.
       type: float
@@ -75,3 +80,19 @@ parameters:
       max: 1
       unit: m/s
       decimal: 2
+    CP_SQUEEZE_VEL:
+      description:
+        short: Collision prevention speed beside the path (FireDrone)
+        long: |-
+          Lowest speed collision prevention imposes for obstacles beside the vehicle's path,
+          between 0.35 m and CP_DIST from it: flying along a wall or through a door narrower
+          than 2 CP_DIST. Obstacles in the path still slow the vehicle to CP_CREEP_VEL. At or
+          above MPC_VEL_MANUAL only obstacles in the path count. Needs CP_SLOW_TTC > 0.
+
+          Only used in Position mode.
+      type: float
+      default: 1.0
+      min: 0
+      max: 20
+      unit: m/s
+      decimal: 1

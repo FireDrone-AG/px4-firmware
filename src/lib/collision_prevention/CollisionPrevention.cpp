@@ -194,7 +194,13 @@ void CollisionPrevention::_calculateConstrainedSetpoint(Vector2f &setpoint_accel
 	if (_obstacle_data_present && is_stick_deflected) {
 
 		_transformSetpoint(setpoint_accel);
-		_setpoint_vel = setpoint_vel;
+
+		if (_param_cp_slow_ttc.get() > 0.f) {
+			// FireDrone: corridor speed limit replaces the stock split and braking term
+			setpoint_accel = _checkSetpointDirectionFeasability() ?
+					 _constrainToCorridor(setpoint_accel, setpoint_vel, now) : Vector2f{};
+			return;
+		}
 
 		float vel_comp_accel = INFINITY;
 		Vector2f vel_comp_accel_dir{};
@@ -494,12 +500,11 @@ CollisionPrevention::_constrainAccelerationSetpoint(const float &setpoint_length
 	const Vector2f normal_component = _closest_dist_dir * (_setpoint_dir.dot(_closest_dist_dir));
 	const Vector2f tangential_component = _setpoint_dir - normal_component;
 
-	const float normal_scale = _getTtcScale(_closest_dist, normal_component.norm() * setpoint_length, _closest_dist_dir);
+	const float normal_scale = _getScale(_closest_dist);
 
 
 	const float closest_dist_tangential = _getObstacleDistance(tangential_component);
-	const float tangential_scale = _getTtcScale(closest_dist_tangential, tangential_component.norm() * setpoint_length,
-				       tangential_component.unit_or_zero());
+	const float tangential_scale = _getScale(closest_dist_tangential);
 
 
 	// only scale accelerations towards the obstacle
@@ -514,6 +519,86 @@ CollisionPrevention::_constrainAccelerationSetpoint(const float &setpoint_length
 }
 
 float
+CollisionPrevention::_getCorridorSpeed(const Vector2f &dir, const float speed_now, const hrt_abstime now)
+{
+	// Two zones along the path. The core is what the airframe would hit: m0054's 0.25 m radius plus 0.1 m.
+	// The band reaches CP_DIST; obstacles there cap the speed at CP_SQUEEZE_VEL instead of stopping the drone,
+	// so it can fly along a wall or through a door narrower than 2 CP_DIST. No widening with distance: a cone
+	// of half a sector made a wall 0.8 m beside the path count from 4.6 m ahead (flysim, 8 Dec).
+	static constexpr float CORE_HALF_WIDTH = 0.35f;
+	static constexpr float EDGE = 0.1f; // limits blend over this width at both zone edges, against flicker
+	const float keep = _min_dist_to_keep;
+	const float core = math::min(CORE_HALF_WIDTH, keep);
+	const float ttc = _param_cp_slow_ttc.get();
+	const float creep = _param_cp_creep_vel.get();
+	const float squeeze = _param_cp_squeeze_vel.get();
+	float speed_allowed = INFINITY;
+
+	for (int i = 0; i < BIN_COUNT; i++) {
+		const uint16_t distance_cm = _obstacle_map_body_frame.distances[i];
+
+		// skip bins without data and "clear" bins (radar mapping sends 601 cm with max_distance 600)
+		if (distance_cm <= _obstacle_map_body_frame.min_distance || distance_cm >= _obstacle_map_body_frame.max_distance) {
+			continue;
+		}
+
+		const float bin_angle = _vehicle_yaw + math::radians((float)i * BIN_SIZE + _obstacle_map_body_frame.angle_offset);
+		const Vector2f point = Vector2f(cosf(bin_angle), sinf(bin_angle)) * (distance_cm * 0.01f);
+		const float along = point.dot(dir);
+		const float lateral = fabsf(dir % point);
+
+		if (along <= 0.f || lateral >= keep) {
+			continue;
+		}
+
+		// time-to-contact limit: distance flown before the point is within CP_DIST, less the data delay
+		const float delay = _param_cp_delay.get() + (now - _data_timestamps[i]) * 1e-6f;
+		const float entry = along - sqrtf(math::max(0.f, keep * keep - lateral * lateral)) - speed_now * delay;
+		const float ttc_limit = math::max(creep, entry / ttc, 0.f);
+		const float band_limit = math::max(ttc_limit, squeeze);
+
+		// core -> band across the core edge, band -> free across the outer edge
+		const float to_band = math::constrain((lateral - (core - EDGE)) / EDGE, 0.f, 1.f);
+		const float to_free = math::constrain((lateral - (keep - EDGE)) / EDGE, 0.f, 0.99f);
+		const float limit = (ttc_limit + to_band * (band_limit - ttc_limit)) / (1.f - to_free);
+
+		speed_allowed = math::min(speed_allowed, limit);
+	}
+
+	return speed_allowed;
+}
+
+Vector2f
+CollisionPrevention::_constrainToCorridor(const Vector2f &setpoint_accel, const Vector2f &setpoint_vel,
+		const hrt_abstime now)
+{
+	// StickAccelerationXY holds a stick acceleration a at speed a / k against its drag,
+	// k = 2 MPC_ACC_HOR / MPC_VEL_MANUAL (StickAccelerationXY::generateSetpoints).
+	const float drag_per_speed = 2.f * _param_mpc_acc_hor.get() / _param_mpc_vel_manual.get();
+	const Vector2f stick_dir = setpoint_accel.unit_or_zero();
+	const float stick_speed = setpoint_accel.norm() / drag_per_speed;
+	const float corridor_speed = _getCorridorSpeed(stick_dir, math::max(0.f, setpoint_vel.dot(stick_dir)), now);
+
+	// Shorten the stick along its own direction only, so collision prevention never adds sideways motion.
+	Vector2f accel = setpoint_accel * math::min(1.f, corridor_speed / stick_speed);
+
+	// Faster than the corridor along the direction of travel allows: brake along that direction with the
+	// velocity controller's gain (drag alone has a 0.8 s time constant with MPC_ACC_HOR 3, MPC_VEL_MANUAL 5).
+	const float speed = setpoint_vel.norm();
+
+	if (speed > FLT_EPSILON) {
+		const Vector2f travel_dir = setpoint_vel / speed;
+		const float excess = speed - _getCorridorSpeed(travel_dir, speed, now);
+
+		if (excess > 0.f) {
+			accel -= travel_dir * (_param_mpc_xy_vel_p_acc.get() * excess);
+		}
+	}
+
+	return accel;
+}
+
+float
 CollisionPrevention::_getScale(const float &reference_distance)
 {
 	float scale = (reference_distance - _min_dist_to_keep);
@@ -525,45 +610,10 @@ CollisionPrevention::_getScale(const float &reference_distance)
 	return scale;
 }
 
-float
-CollisionPrevention::_getTtcScale(const float reference_distance, const float accel_towards,
-				  const Vector2f &towards_dir)
-{
-	const float ttc = _param_cp_slow_ttc.get();
-	const float creep = _param_cp_creep_vel.get();
-
-	// With a creep speed the TTC limit also applies inside CP_DIST, so the drone keeps creeping to contact.
-	if (ttc <= 0.f || accel_towards < FLT_EPSILON || (reference_distance <= _min_dist_to_keep && creep <= 0.f)) {
-		return _getScale(reference_distance);
-	}
-
-	// Bins at or beyond the sensor's max range hold "clear" readings (radar mapping sends 601 cm
-	// with max_distance 600), not obstacles.
-	if (reference_distance * 100.f >= _obstacle_map_body_frame.max_distance) {
-		return 1.f;
-	}
-
-	// FireDrone: allow at most the speed that reaches the keep distance in CP_SLOW_TTC seconds.
-	// StickAccelerationXY holds a stick acceleration a at speed a / k against its drag,
-	// k = 2 MPC_ACC_HOR / MPC_VEL_MANUAL (StickAccelerationXY::generateSetpoints).
-	const float drag_per_speed = 2.f * _param_mpc_acc_hor.get() / _param_mpc_vel_manual.get();
-	// FireDrone: never below CP_CREEP_VEL, so a held stick reaches the obstacle at the creep speed.
-	const float speed_allowed = math::max(creep, (reference_distance - _min_dist_to_keep) / ttc);
-	// Above the allowed speed, brake towards it with the velocity controller's gain instead of
-	// coasting down on drag alone (0.8 s time constant with m0054's MPC_ACC_HOR 3, MPC_VEL_MANUAL 5).
-	const float speed_towards = _setpoint_vel.dot(towards_dir);
-	const float accel_allowed = speed_allowed * drag_per_speed
-				    + _param_mpc_xy_vel_p_acc.get() * math::min(0.f, speed_allowed - speed_towards);
-	return math::constrain(accel_allowed / accel_towards, -1.f, 1.f);
-}
-
 void CollisionPrevention::_getVelocityCompensationAcceleration(const float vehicle_yaw_angle_rad,
 		const Vector2f &setpoint_vel,
 		const hrt_abstime now, float &vel_comp_accel, Vector2f &vel_comp_accel_dir)
 {
-	// FireDrone: CP_CREEP_VEL only together with CP_SLOW_TTC
-	const float creep = _param_cp_slow_ttc.get() > 0.f ? _param_cp_creep_vel.get() : 0.f;
-
 	for (int i = 0; i < BIN_COUNT; i++) {
 		const float max_range = _data_maxranges[i] * 0.01f;
 
@@ -596,12 +646,10 @@ void CollisionPrevention::_getVelocityCompensationAcceleration(const float vehic
 			if (stop_distance >= 0.f) {
 				const float max_vel = math::trajectory::computeMaxSpeedFromDistance(_param_mpc_jerk_max.get(),
 						      _param_mpc_acc_hor.get(), stop_distance, 0.f);
-				curr_acc_vel_constraint = _param_mpc_xy_vel_p_acc.get() * math::min(math::max(max_vel, creep) - curr_vel_parallel,
-							  0.f);
+				curr_acc_vel_constraint = _param_mpc_xy_vel_p_acc.get() * math::min(max_vel - curr_vel_parallel, 0.f);
 
 			} else {
-				// FireDrone: brake to CP_CREEP_VEL (stock: to 0) inside the keep and delay distance
-				curr_acc_vel_constraint = _param_mpc_xy_vel_p_acc.get() * math::min(creep - curr_vel_parallel, 0.f);
+				curr_acc_vel_constraint = -1.f * _param_mpc_xy_vel_p_acc.get() * curr_vel_parallel;
 			}
 
 			if (curr_acc_vel_constraint < vel_comp_accel) {
