@@ -1370,3 +1370,172 @@ TEST_F(CollisionPreventionTest, enterData)
 	EXPECT_TRUE(cp.test_enterData(16, 30.f, 1.5f)); //longer range, reading in range
 	EXPECT_TRUE(cp.test_enterData(16, 30.f, 31.f)); //longer range, reading out of range
 }
+
+// FireDrone: CP_SLOW_TTC, CP_CREEP_VEL and CP_SQUEEZE_VEL corridor limit. Body frame, yaw 0: bin i points i * 5 deg
+// right of ahead.
+static Vector2f corridorSetpoint(const uint16_t (&distances)[72], float cp_dist, float ttc, float creep,
+				 const Vector2f &stick = Vector2f(6.f, 0.f), const Vector2f &velocity = Vector2f(0.f, 0.f),
+				 float squeeze = 1.f)
+{
+	TestCollisionPrevention cp;
+	vehicle_attitude_s attitude{};
+	attitude.timestamp = hrt_absolute_time();
+	attitude.q[0] = 1.0f;
+
+	float guide = 0.f;
+	float delay = 0.f;
+	param_set(param_handle(px4::params::CP_DIST), &cp_dist);
+	param_set(param_handle(px4::params::CP_GUIDE_ANG), &guide);
+	param_set(param_handle(px4::params::CP_DELAY), &delay);
+	param_set(param_handle(px4::params::CP_SLOW_TTC), &ttc);
+	param_set(param_handle(px4::params::CP_CREEP_VEL), &creep);
+	param_set(param_handle(px4::params::CP_SQUEEZE_VEL), &squeeze);
+	cp.paramsChanged();
+
+	obstacle_distance_s message{};
+	message.frame = message.MAV_FRAME_BODY_FRD;
+	message.min_distance = 5;
+	message.max_distance = 600;
+	message.increment = 5;
+	message.timestamp = hrt_absolute_time();
+	memcpy(message.distances, distances, sizeof(distances));
+
+	orb_advert_t obstacle_distance_pub = orb_advertise(ORB_ID(obstacle_distance), &message);
+	orb_advert_t vehicle_attitude_pub = orb_advertise(ORB_ID(vehicle_attitude), &attitude);
+	Vector2f setpoint = stick;
+	cp.modifySetpoint(setpoint, velocity);
+	orb_unadvertise(obstacle_distance_pub);
+	orb_unadvertise(vehicle_attitude_pub);
+	return setpoint;
+}
+
+// every bin "clear" (max_distance + 1) except the given ones
+static void clearBins(uint16_t (&distances)[72])
+{
+	for (int i = 0; i < 72; i++) { distances[i] = 601; }
+}
+
+// a straight wall at wall_m ahead, square to the nose, as far as +-60 deg
+static void wallAhead(uint16_t (&distances)[72], float wall_m)
+{
+	clearBins(distances);
+
+	for (int i = -12; i <= 12; i++) {
+		distances[(i + 72) % 72] = (uint16_t)(wall_m * 100.f / cosf(math::radians(i * 5.f)));
+	}
+}
+
+static float dragPerSpeed()
+{
+	float acc_hor, vel_manual;
+	param_get(param_handle(px4::params::MPC_ACC_HOR), &acc_hor);
+	param_get(param_handle(px4::params::MPC_VEL_MANUAL), &vel_manual);
+	return 2.f * acc_hor / vel_manual;
+}
+
+TEST_F(CollisionPreventionTest, slowTtcLimitsSpeedTowardsObstacle)
+{
+	// WHEN: a wall is 3 m ahead, CP_DIST 0.6 m, CP_SLOW_TTC 2 s
+	uint16_t d[72]; wallAhead(d, 3.f);
+	const Vector2f setpoint = corridorSetpoint(d, 0.6f, 2.f, 0.f);
+
+	// THEN: the stick is limited to the acceleration that holds (3 - 0.6) / 2 = 1.2 m/s against drag
+	EXPECT_NEAR(setpoint(0), 1.2f * dragPerSpeed(), 1e-3f);
+	EXPECT_NEAR(setpoint(1), 0.f, 1e-4f);
+}
+
+TEST_F(CollisionPreventionTest, slowTtcFarObstacleUntouched)
+{
+	// WHEN: the wall is 5.9 m ahead, where stock CP would already cut the stick
+	uint16_t d[72]; wallAhead(d, 5.9f);
+	const Vector2f setpoint = corridorSetpoint(d, 0.6f, 0.5f, 0.f);
+
+	// THEN: the allowed speed (10.6 m/s) is above what the stick asks for, so the stick is untouched
+	EXPECT_NEAR(setpoint(0), 6.f, 1e-4f);
+}
+
+TEST_F(CollisionPreventionTest, creepInsideKeepDistance)
+{
+	// WHEN: the wall is 0.4 m ahead, inside CP_DIST 0.6 m, with and without a 0.3 m/s creep speed
+	uint16_t d[72]; wallAhead(d, 0.4f);
+	const Vector2f stop = corridorSetpoint(d, 0.6f, 2.f, 0.f);
+	const Vector2f creep = corridorSetpoint(d, 0.6f, 2.f, 0.3f);
+
+	// THEN: without creep the stick is cut to zero; with creep it holds 0.3 m/s against drag
+	EXPECT_NEAR(stop(0), 0.f, 1e-4f);
+	EXPECT_NEAR(creep(0), 0.3f * dragPerSpeed(), 1e-3f);
+}
+
+TEST_F(CollisionPreventionTest, corridorIgnoresObstaclesBesideThePath)
+{
+	// WHEN: flying ahead at 3 m/s past a pillar 1.0 m right of the path (1.5 m ahead) and along a wall 1.0 m to the left
+	uint16_t d[72]; clearBins(d);
+	d[7] = (uint16_t)(100.f * sqrtf(1.5f * 1.5f + 1.f));  // atan(1 / 1.5) = 34 deg ~ bin 7
+
+	for (int i = 1; i <= 17; i++) { d[72 - i] = (uint16_t)(100.f / sinf(math::radians(i * 5.f))); }
+
+	const Vector2f setpoint = corridorSetpoint(d, 0.6f, 2.f, 0.f, Vector2f(6.f, 0.f), Vector2f(3.f, 0.f));
+
+	// THEN: neither is in the 0.6 m corridor, so the stick is untouched and there is no braking
+	EXPECT_NEAR(setpoint(0), 6.f, 1e-4f);
+	EXPECT_NEAR(setpoint(1), 0.f, 1e-4f);
+}
+
+TEST_F(CollisionPreventionTest, angledWallKeepsStickDirection)
+{
+	// WHEN: a wall 25 deg off square is 2 m ahead and the drone flies at it at 1.5 m/s
+	uint16_t d[72]; clearBins(d);
+
+	for (int i = -12; i <= 12; i++) {
+		d[(i + 72) % 72] = (uint16_t)(200.f * cosf(math::radians(25.f)) / cosf(math::radians(i * 5.f - 25.f)));
+	}
+
+	const Vector2f setpoint = corridorSetpoint(d, 0.6f, 2.f, 0.1f, Vector2f(6.f, 0.f), Vector2f(1.5f, 0.f));
+
+	// THEN: the request is shortened and braked, but only along the stick: nothing sideways
+	EXPECT_LT(setpoint(0), 0.f);
+	EXPECT_NEAR(setpoint(1), 0.f, 1e-4f);
+}
+
+// a straight wall lateral_m to the right of the path, alongside from just ahead out to 6 m
+static void wallAlongsideRight(uint16_t (&distances)[72], float lateral_m)
+{
+	clearBins(distances);
+
+	for (int i = 1; i <= 17; i++) { distances[i] = (uint16_t)(100.f * lateral_m / sinf(math::radians(i * 5.f))); }
+}
+
+TEST_F(CollisionPreventionTest, wallBesideThePathCapsAtSqueezeSpeed)
+{
+	// WHEN: flying ahead along a wall 0.45 m to the right, between the 0.35 m core and CP_DIST 0.6 m
+	uint16_t d[72]; wallAlongsideRight(d, 0.45f);
+	const Vector2f setpoint = corridorSetpoint(d, 0.6f, 2.f, 0.1f);
+
+	// THEN: the stick is limited to CP_SQUEEZE_VEL (1 m/s), not the creep speed, and not turned
+	EXPECT_NEAR(setpoint(0), 1.f * dragPerSpeed(), 1e-3f);
+	EXPECT_NEAR(setpoint(1), 0.f, 1e-4f);
+}
+
+TEST_F(CollisionPreventionTest, squeezeAboveFullStickIgnoresTheBand)
+{
+	// WHEN: the same wall, CP_SQUEEZE_VEL above full-stick speed
+	uint16_t d[72]; wallAlongsideRight(d, 0.45f);
+	const Vector2f setpoint = corridorSetpoint(d, 0.6f, 2.f, 0.1f, Vector2f(6.f, 0.f), Vector2f(0.f, 0.f), 20.f);
+
+	// THEN: only the path's core counts, so the stick is untouched
+	EXPECT_NEAR(setpoint(0), 6.f, 1e-4f);
+}
+
+TEST_F(CollisionPreventionTest, obstacleInTheCoreUsesTheTtcLimit)
+{
+	// WHEN: a pillar 1 m away, 10 deg right of the path (bin 2): 0.17 m beside it, in the core
+	uint16_t d[72]; clearBins(d);
+	d[2] = 100;
+	const float along = cosf(math::radians(10.f)), lateral = sinf(math::radians(10.f));
+	const Vector2f setpoint = corridorSetpoint(d, 0.6f, 2.f, 0.1f);
+
+	// THEN: the time-to-contact limit applies, below CP_SQUEEZE_VEL: (distance to CP_DIST) / CP_SLOW_TTC
+	const float expected = (along - sqrtf(0.6f * 0.6f - lateral * lateral)) / 2.f;
+	EXPECT_LT(expected, 1.f);
+	EXPECT_NEAR(setpoint(0), expected * dragPerSpeed(), 1e-3f);
+}

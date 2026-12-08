@@ -195,6 +195,13 @@ void CollisionPrevention::_calculateConstrainedSetpoint(Vector2f &setpoint_accel
 
 		_transformSetpoint(setpoint_accel);
 
+		if (_param_cp_slow_ttc.get() > 0.f) {
+			// FireDrone: corridor speed limit replaces the stock split and braking term
+			setpoint_accel = _checkSetpointDirectionFeasability() ?
+					 _constrainToCorridor(setpoint_accel, setpoint_vel, now) : Vector2f{};
+			return;
+		}
+
 		float vel_comp_accel = INFINITY;
 		Vector2f vel_comp_accel_dir{};
 
@@ -509,6 +516,86 @@ CollisionPrevention::_constrainAccelerationSetpoint(const float &setpoint_length
 	}
 
 	return new_setpoint;
+}
+
+float
+CollisionPrevention::_getCorridorSpeed(const Vector2f &dir, const float speed_now, const hrt_abstime now)
+{
+	// Two zones along the path. The core is what the airframe would hit: m0054's 0.25 m radius plus 0.1 m.
+	// The band reaches CP_DIST; obstacles there cap the speed at CP_SQUEEZE_VEL instead of stopping the drone,
+	// so it can fly along a wall or through a door narrower than 2 CP_DIST. No widening with distance: a cone
+	// of half a sector made a wall 0.8 m beside the path count from 4.6 m ahead (flysim, 8 Dec).
+	static constexpr float CORE_HALF_WIDTH = 0.35f;
+	static constexpr float EDGE = 0.1f; // limits blend over this width at both zone edges, against flicker
+	const float keep = _min_dist_to_keep;
+	const float core = math::min(CORE_HALF_WIDTH, keep);
+	const float ttc = _param_cp_slow_ttc.get();
+	const float creep = _param_cp_creep_vel.get();
+	const float squeeze = _param_cp_squeeze_vel.get();
+	float speed_allowed = INFINITY;
+
+	for (int i = 0; i < BIN_COUNT; i++) {
+		const uint16_t distance_cm = _obstacle_map_body_frame.distances[i];
+
+		// skip bins without data and "clear" bins (radar mapping sends 601 cm with max_distance 600)
+		if (distance_cm <= _obstacle_map_body_frame.min_distance || distance_cm >= _obstacle_map_body_frame.max_distance) {
+			continue;
+		}
+
+		const float bin_angle = _vehicle_yaw + math::radians((float)i * BIN_SIZE + _obstacle_map_body_frame.angle_offset);
+		const Vector2f point = Vector2f(cosf(bin_angle), sinf(bin_angle)) * (distance_cm * 0.01f);
+		const float along = point.dot(dir);
+		const float lateral = fabsf(dir % point);
+
+		if (along <= 0.f || lateral >= keep) {
+			continue;
+		}
+
+		// time-to-contact limit: distance flown before the point is within CP_DIST, less the data delay
+		const float delay = _param_cp_delay.get() + (now - _data_timestamps[i]) * 1e-6f;
+		const float entry = along - sqrtf(math::max(0.f, keep * keep - lateral * lateral)) - speed_now * delay;
+		const float ttc_limit = math::max(creep, entry / ttc, 0.f);
+		const float band_limit = math::max(ttc_limit, squeeze);
+
+		// core -> band across the core edge, band -> free across the outer edge
+		const float to_band = math::constrain((lateral - (core - EDGE)) / EDGE, 0.f, 1.f);
+		const float to_free = math::constrain((lateral - (keep - EDGE)) / EDGE, 0.f, 0.99f);
+		const float limit = (ttc_limit + to_band * (band_limit - ttc_limit)) / (1.f - to_free);
+
+		speed_allowed = math::min(speed_allowed, limit);
+	}
+
+	return speed_allowed;
+}
+
+Vector2f
+CollisionPrevention::_constrainToCorridor(const Vector2f &setpoint_accel, const Vector2f &setpoint_vel,
+		const hrt_abstime now)
+{
+	// StickAccelerationXY holds a stick acceleration a at speed a / k against its drag,
+	// k = 2 MPC_ACC_HOR / MPC_VEL_MANUAL (StickAccelerationXY::generateSetpoints).
+	const float drag_per_speed = 2.f * _param_mpc_acc_hor.get() / _param_mpc_vel_manual.get();
+	const Vector2f stick_dir = setpoint_accel.unit_or_zero();
+	const float stick_speed = setpoint_accel.norm() / drag_per_speed;
+	const float corridor_speed = _getCorridorSpeed(stick_dir, math::max(0.f, setpoint_vel.dot(stick_dir)), now);
+
+	// Shorten the stick along its own direction only, so collision prevention never adds sideways motion.
+	Vector2f accel = setpoint_accel * math::min(1.f, corridor_speed / stick_speed);
+
+	// Faster than the corridor along the direction of travel allows: brake along that direction with the
+	// velocity controller's gain (drag alone has a 0.8 s time constant with MPC_ACC_HOR 3, MPC_VEL_MANUAL 5).
+	const float speed = setpoint_vel.norm();
+
+	if (speed > FLT_EPSILON) {
+		const Vector2f travel_dir = setpoint_vel / speed;
+		const float excess = speed - _getCorridorSpeed(travel_dir, speed, now);
+
+		if (excess > 0.f) {
+			accel -= travel_dir * (_param_mpc_xy_vel_p_acc.get() * excess);
+		}
+	}
+
+	return accel;
 }
 
 float
